@@ -29,7 +29,7 @@
 
 ### 方式一：预编译包
 
-见本仓库 [`release/`](release) 目录（也可在 Releases 页面查看）：
+见本仓库 [`release/`](release) 目录（点开文件后点击右上角 **Download raw file** 即可下载）：
 
 | 文件 | 说明 |
 | :--- | :--- |
