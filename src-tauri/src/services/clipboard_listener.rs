@@ -17,7 +17,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 /// Run captures on a worker thread. The returned closure marks the clipboard
 /// as changed: the worker captures as soon as it is free, and changes seen
 /// while it is busy collapse into one capture of the latest value.
-#[cfg(any(target_os = "macos", target_os = "windows"))]
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
 fn spawn_capture_worker(
     callback: Arc<dyn Fn() + Send + Sync + 'static>,
 ) -> Arc<dyn Fn() + Send + Sync + 'static> {
@@ -148,7 +148,25 @@ pub fn listen_clipboard(callback: Arc<dyn Fn() + Send + Sync + 'static>) {
         return;
     }
 
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    // Linux/X11: XFixes reports selection-owner changes on CLIPBOARD. Captures
+    // run on the shared worker, so quick successive copies collapse into one
+    // capture of the latest value (same design as macOS/Windows).
+    #[cfg(target_os = "linux")]
+    {
+        let notify = spawn_capture_worker(callback);
+        std::thread::spawn(move || loop {
+            if let Err(err) =
+                crate::infrastructure::linux_api::clipboard::watch_clipboard_changes(notify.clone())
+            {
+                eprintln!(">>> [CLIPBOARD] X11 watcher unavailable: {err}");
+            }
+            // X connection lost (X restart?) — retry shortly.
+            std::thread::sleep(std::time::Duration::from_secs(2));
+        });
+        return;
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
     {
         let _ = callback;
         eprintln!(">>> [CLIPBOARD] listener unsupported on this platform");

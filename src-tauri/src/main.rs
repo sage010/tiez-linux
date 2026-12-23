@@ -21,7 +21,55 @@ use crate::app::setup;
 use crate::error::AppResult;
 use crate::global_state::*;
 
+/// Linux/Kylin: load the bundled X11 compatibility shim (`libtiez-x11-compat.so`
+/// next to the executable) by re-executing this binary with `LD_PRELOAD` set.
+///
+/// The shim disables SysV MIT-SHM (kysec makes Xorg reject `ShmAttach` for
+/// unsigned clients, which aborts cairo's XCB backend) and keeps benign
+/// window-manager focus/extents races from aborting the process through GDK's
+/// fatal X error handler. It is a no-op when the library is not installed, so
+/// other distributions are unaffected. `exec()` keeps the PID and session.
+#[cfg(target_os = "linux")]
+fn ensure_x11_compat_shim() {
+    use std::os::unix::process::CommandExt;
+
+    if std::env::var_os("TIEZ_X11_COMPAT_SHIM").is_some() {
+        return;
+    }
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let Some(dir) = exe.parent() else {
+        return;
+    };
+    let lib = dir.join("libtiez-x11-compat.so");
+    if !lib.is_file() {
+        return;
+    }
+
+    let mut preload = std::env::var("LD_PRELOAD").unwrap_or_default();
+    if !preload
+        .split(':')
+        .any(|entry| entry.ends_with("libtiez-x11-compat.so"))
+    {
+        preload = if preload.is_empty() {
+            lib.display().to_string()
+        } else {
+            format!("{}:{}", lib.display(), preload)
+        };
+    }
+
+    let _ = std::process::Command::new(&exe)
+        .args(std::env::args_os().skip(1))
+        .env("LD_PRELOAD", preload)
+        .env("TIEZ_X11_COMPAT_SHIM", "1")
+        .exec();
+}
+
 fn main() -> AppResult<()> {
+    #[cfg(target_os = "linux")]
+    ensure_x11_compat_shim();
+
     // Install rustls crypto provider explicitly because rumqttc is built with
     // `use-rustls-no-provider` and will panic if no provider is registered.
     let _ = rustls::crypto::ring::default_provider().install_default();

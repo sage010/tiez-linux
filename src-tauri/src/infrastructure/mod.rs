@@ -6,6 +6,8 @@ pub mod net_interfaces;
 pub mod macos_api;
 pub mod repository;
 pub mod bundled_sound;
+#[cfg(target_os = "linux")]
+pub mod linux_api;
 #[cfg(target_os = "windows")]
 pub mod windows_ext;
 

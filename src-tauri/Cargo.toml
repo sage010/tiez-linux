@@ -11,6 +11,9 @@ default-run = "tiez-app"
 [features]
 portable = []
 devtools = ["tauri/devtools"]
+# [Linux port] `cargo build --release --features custom-protocol` embeds dist/web
+# into the binary (same feature the Tauri CLI enables for production builds).
+custom-protocol = ["tauri/custom-protocol"]
 
 [lib]
 # The `_lib` suffix may seem redundant but it is necessary
@@ -72,22 +75,13 @@ zip = { version = "4", default-features = false, features = ["deflate-flate2", "
 flate2 = "1"
 encoding_rs = "0.8"
 
-[target.'cfg(target_os = "macos")'.dependencies]
-block2 = "0.6"
-libc = "0.2"
-objc2 = "0.6.3"
-objc2-foundation = { version = "0.3.2", features = ["block2", "NSData", "NSDictionary", "NSError", "NSFileManager", "NSNotification", "NSObject", "NSOperation", "NSString", "NSArray", "NSURL", "NSGeometry"] }
-objc2-app-kit = { version = "0.3.2", features = ["NSBitmapImageRep", "NSImage", "NSImageRep", "NSWorkspace", "NSPasteboard", "NSPasteboardItem", "NSRunningApplication", "NSWindow", "NSPanel", "NSApplication", "NSSound", "NSEvent", "NSDragging", "NSDraggingItem", "NSDraggingSession", "NSView", "NSResponder", "NSGraphicsContext", "objc2-core-graphics"] }
-tauri-nspanel = { git = "https://github.com/ahkohd/tauri-nspanel", branch = "v2.1" }
-security-framework = "2"
+# [Linux port] X11 clipboard / window helpers (already in the dependency graph
+# via arboard & clipboard-rs; declared directly for the linux_api module).
+x11rb = { version = "0.13", features = ["xfixes"] }
+percent-encoding = "2.3"
 
-[target.'cfg(target_os = "windows")'.dependencies]
-hound = { version = "3.5", default-features = false }
-webview2-com = "0.38"
-windows = { version = "0.61", features = ["Win32_Foundation", "Win32_Media_Audio", "Win32_UI_WindowsAndMessaging", "Win32_System_ProcessStatus", "Win32_System_Threading", "Win32_UI_Shell", "Win32_UI_Shell_Common", "Win32_UI_Input_KeyboardAndMouse", "Win32_Graphics_Dwm", "Win32_System_LibraryLoader", "Win32_System_DataExchange", "Win32_System_Memory", "Win32_UI_Controls", "Win32_Security_Cryptography", "Win32_UI_Accessibility", "Win32_UI_Input_Ime", "Win32_Globalization", "Win32_Graphics_Gdi", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Ole", "Win32_System_SystemServices", "Win32_Storage_FileSystem"] }
-windows-core = "0.61"
-windows-version = "0.1.1"
-winreg = "0.55.0"
+# [Linux port] macOS/Windows-only target dependencies (objc2, tauri-nspanel, windows crates)
+# were removed for the Linux build; see Cargo.toml.orig for the upstream manifest.
 
 # ============ Release 体积优化 ============
 [profile.release]
@@ -118,3 +112,15 @@ opt-level = 3
 opt-level = 3
 [profile.release.package.adler2]
 opt-level = 3
+
+# [Linux port] Local patches so the Tauri 2 stack builds against WebKitGTK 4.0
+# (libsoup-2.4, glib 2.64) instead of WebKitGTK 4.1 / libsoup-3.0.
+[patch.crates-io]
+soup3-sys = { path = "vendor/soup3-sys" }
+soup3 = { path = "vendor/soup3" }
+webkit2gtk-sys = { path = "vendor/webkit2gtk-sys" }
+webkit2gtk = { path = "vendor/webkit2gtk" }
+javascriptcore-rs-sys = { path = "vendor/javascriptcore-rs-sys" }
+wry = { path = "vendor/wry" }
+# Linux port: IPC over the postMessage interface (WebKitGTK 4.0 has no request-body API)
+tauri = { path = "vendor/tauri" }

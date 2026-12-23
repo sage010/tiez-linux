@@ -1,0 +1,14 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=TieZ
+Name[zh_CN]=TieZ 剪贴板
+Comment=Clipboard manager with history, search and quick paste
+Comment[zh_CN]=剪贴板历史管理、搜索与快捷粘贴
+Exec=@APP_EXEC@
+Icon=tiez
+Terminal=false
+Categories=Utility;GTK;
+Keywords=clipboard;paste;history;剪贴板;粘贴;
+StartupNotify=false
+StartupWMClass=Tiez-app

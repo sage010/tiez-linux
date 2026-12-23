@@ -1,0 +1,14 @@
+[package]
+name = "soup3"
+version = "0.5.0"
+edition = "2021"
+description = "Linux compatibility shim: the subset of the soup3 (libsoup 3) API used by webkit2gtk-rs 2.0 / wry 0.55, implemented on libsoup-2.4"
+license = "MIT"
+
+[lib]
+name = "soup"
+
+[dependencies]
+soup3-sys = { path = "../soup3-sys", version = "0.5.0" }
+glib = "0.18"
+libc = "0.2"

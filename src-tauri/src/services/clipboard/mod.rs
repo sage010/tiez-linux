@@ -23,7 +23,12 @@ fn get_platform_clipboard_html() -> Option<String> {
     .and_then(|raw| utils::parse_cf_html(&raw))
 }
 
-#[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
+#[cfg(target_os = "linux")]
+fn get_platform_clipboard_html() -> Option<String> {
+    crate::infrastructure::linux_api::clipboard::get_clipboard_html()
+}
+
+#[cfg(all(not(target_os = "macos"), not(target_os = "windows"), not(target_os = "linux")))]
 fn get_platform_clipboard_html() -> Option<String> {
     None
 }
@@ -391,6 +396,8 @@ pub fn start_clipboard_monitor(app_handle: AppHandle) {
         #[cfg(target_os = "windows")]
         let source_snapshot =
             crate::infrastructure::windows_api::window_tracker::get_clipboard_source_app_info();
+        #[cfg(target_os = "linux")]
+        let source_snapshot = linux_source_snapshot();
 
         // Snapshot file URLs immediately. Finder can replace the pasteboard
         // again while we wait for richer text formats, making an earlier file
@@ -401,6 +408,11 @@ pub fn start_clipboard_monitor(app_handle: AppHandle) {
         #[cfg(target_os = "windows")]
         let mut clipboard_files_snapshot =
             unsafe { crate::infrastructure::windows_api::win_clipboard::get_clipboard_files() };
+        // Linux/X11: file copies are published as text/uri-list; snapshot them
+        // right away so a later clipboard change cannot overwrite the list.
+        #[cfg(target_os = "linux")]
+        let clipboard_files_snapshot =
+            crate::infrastructure::linux_api::clipboard::get_clipboard_files();
 
         // Give source apps (especially Excel) a brief moment to finish writing
         // non-file payloads. File URLs are already complete in the event snapshot.
@@ -679,6 +691,55 @@ pub fn start_clipboard_monitor(app_handle: AppHandle) {
             }
         }
 
+        // Linux/X11: file managers publish copied files as text/uri-list.
+        // Handle them before the text/image fallbacks so a file copy is not
+        // mistaken for its path text.
+        #[cfg(target_os = "linux")]
+        {
+            if let Some(file_paths) = clipboard_files_snapshot.clone() {
+                let file_content = file_paths.join("\n");
+                let mut hasher = std::collections::hash_map::DefaultHasher::new();
+                use std::hash::{Hash, Hasher};
+                utils::normalize_clipboard_line_endings(&file_content).hash(&mut hasher);
+                let current_hash = hasher.finish();
+
+                let last_app_hash = crate::LAST_APP_SET_HASH.load(Ordering::SeqCst);
+                let last_app_time = crate::LAST_APP_SET_TIMESTAMP.load(Ordering::SeqCst);
+                let now_secs = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_secs();
+
+                if (last_app_hash != 0 && current_hash == last_app_hash)
+                    && now_secs.saturating_sub(last_app_time) < 10
+                {
+                    return;
+                }
+
+                let settings = app.state::<SettingsState>();
+                if settings.capture_files.load(Ordering::Relaxed) {
+                    println!(
+                        ">>> [CLIPBOARD] X11 file copy captured ({} item(s))",
+                        file_paths.len()
+                    );
+                    process_new_entry_with_source(
+                        &app,
+                        ClipboardData::Files(file_paths),
+                        source_snapshot.clone(),
+                    );
+                } else if let Some((bytes, extension)) = single_image_file(&file_paths) {
+                    process_new_entry_with_source(
+                        &app,
+                        ClipboardData::Image { bytes, extension },
+                        source_snapshot.clone(),
+                    );
+                } else {
+                    println!(">>> [CLIPBOARD] X11 file copy ignored: file capture is disabled");
+                }
+                return;
+            }
+        }
+
         #[cfg(target_os = "macos")]
         let clipboard_html_snapshot = {
             let settings = app.state::<SettingsState>();
@@ -907,7 +968,7 @@ pub fn start_clipboard_monitor(app_handle: AppHandle) {
                                 image.height,
                                 &image.bytes,
                             ) {
-                                #[cfg(target_os = "windows")]
+                                #[cfg(any(target_os = "windows", target_os = "linux"))]
                                 process_new_entry_with_source(
                                     &app,
                                     ClipboardData::Image {
@@ -916,7 +977,7 @@ pub fn start_clipboard_monitor(app_handle: AppHandle) {
                                     },
                                     source_snapshot.clone(),
                                 );
-                                #[cfg(not(target_os = "windows"))]
+                                #[cfg(not(any(target_os = "windows", target_os = "linux")))]
                                 process_new_entry(
                                     &app,
                                     ClipboardData::Image {
@@ -1098,7 +1159,7 @@ pub fn start_clipboard_monitor(app_handle: AppHandle) {
                                     }
                                 }
 
-                                #[cfg(target_os = "windows")]
+                                #[cfg(any(target_os = "windows", target_os = "linux"))]
                                 process_new_entry_with_source(
                                     &app,
                                     ClipboardData::RichText {
@@ -1107,7 +1168,7 @@ pub fn start_clipboard_monitor(app_handle: AppHandle) {
                                     },
                                     source_snapshot.clone(),
                                 );
-                                #[cfg(not(target_os = "windows"))]
+                                #[cfg(not(any(target_os = "windows", target_os = "linux")))]
                                 process_new_entry(
                                     &app,
                                     ClipboardData::RichText {
@@ -1125,13 +1186,13 @@ pub fn start_clipboard_monitor(app_handle: AppHandle) {
                         if last_app_hash != 0 {
                             crate::LAST_APP_SET_HASH.store(0, Ordering::SeqCst);
                         }
-                        #[cfg(target_os = "windows")]
+                        #[cfg(any(target_os = "windows", target_os = "linux"))]
                         process_new_entry_with_source(
                             &app,
                             ClipboardData::Text(text),
                             source_snapshot.clone(),
                         );
-                        #[cfg(not(target_os = "windows"))]
+                        #[cfg(not(any(target_os = "windows", target_os = "linux")))]
                         process_new_entry(&app, ClipboardData::Text(text), None);
                     }
                 }
@@ -1362,7 +1423,18 @@ pub fn process_new_entry(
     pipeline.execute(&mut ctx);
 }
 
-#[cfg(target_os = "windows")]
+/// Linux: adapts the X11 foreground-app snapshot to the shared source struct
+/// used by the clipboard pipeline.
+#[cfg(target_os = "linux")]
+fn linux_source_snapshot() -> crate::infrastructure::windows_api::window_tracker::ActiveAppInfo {
+    let info = crate::infrastructure::linux_api::window_tracker::get_clipboard_source_app_info();
+    crate::infrastructure::windows_api::window_tracker::ActiveAppInfo {
+        app_name: info.app_name,
+        process_path: info.process_path,
+    }
+}
+
+#[cfg(any(target_os = "windows", target_os = "linux"))]
 fn process_new_entry_with_source(
     app_handle: &AppHandle,
     data: ClipboardData,

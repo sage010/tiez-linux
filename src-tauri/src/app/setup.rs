@@ -1026,8 +1026,8 @@ fn setup_main_window(app: &App, s: &StartupSettings) {
         if let Some(window) = app.get_webview_window("main") {
             #[cfg(not(target_os = "macos"))]
             {
-                #[cfg(not(target_os = "windows"))]
-                crate::infrastructure::macos_api::window::set_window_focusable(&window, true);
+                #[cfg(target_os = "linux")]
+                crate::infrastructure::linux_api::window::set_window_focusable(&window, true);
             }
             let _ = window.show();
 
@@ -1077,6 +1077,19 @@ fn setup_main_window(app: &App, s: &StartupSettings) {
             #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
             let _ = window.set_focus();
 
+            // Linux/X11: the blur-to-hide handler ignores focus loss during the
+            // first moments after a show; record the show so a startup that the
+            // window manager does not focus (focus-stealing prevention) is not
+            // hidden right away.
+            #[cfg(target_os = "linux")]
+            {
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_millis() as u64;
+                LAST_SHOW_TIMESTAMP.store(now, Ordering::Relaxed);
+            }
+
             maybe_open_devtools(&window);
         }
     } else {
@@ -1089,8 +1102,8 @@ fn setup_main_window(app: &App, s: &StartupSettings) {
         // Not showing on startup, but ensure window is focusable when it does appear
         #[cfg(not(target_os = "windows"))]
         if let Some(window) = app.get_webview_window("main") {
-            #[cfg(not(target_os = "macos"))]
-            crate::infrastructure::macos_api::window::set_window_focusable(&window, true);
+            #[cfg(target_os = "linux")]
+            crate::infrastructure::linux_api::window::set_window_focusable(&window, true);
             #[cfg(target_os = "macos")]
             {
                 if let Err(err) =
@@ -1983,6 +1996,14 @@ fn start_edge_docking_monitor(app_handle: AppHandle) {
     });
 }
 
+/// Linux: edge docking relies on per-platform window tracking that the
+/// Linux port does not implement yet; keep the window on screen.
+#[cfg(target_os = "linux")]
+fn start_edge_docking_monitor(_app_handle: AppHandle) {
+    IS_HIDDEN.store(false, Ordering::Relaxed);
+    CURRENT_DOCK.store(0, Ordering::Relaxed);
+}
+
 fn init_analytics(app: &App, repo: &impl SettingsRepository) {
     let machine_id = crate::app::system::get_machine_id();
     let stored_anon_id = repo.get("app.anon_id").unwrap_or(None);
@@ -2207,6 +2228,13 @@ pub fn handle_window_event(window: &tauri::Window, event: &tauri::WindowEvent) {
                 handle_blur(window);
             }
         }
+        tauri::WindowEvent::Moved(position) => {
+            #[cfg(target_os = "linux")]
+            if window.label() == "main" {
+                crate::app::window_manager::note_main_window_moved(position.x, position.y);
+            }
+            let _ = position;
+        }
         tauri::WindowEvent::Resized(size) => {
             if window.label() != "main" {
                 return;
@@ -2302,8 +2330,51 @@ fn persist_window_size(window: &tauri::Window, width: u32, height: u32) {
     });
 }
 
-#[cfg(not(any(target_os = "windows", target_os = "macos")))]
+#[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
 fn handle_blur(_window: &tauri::Window) {}
+
+/// Linux/X11: hide the window when it loses keyboard focus (clicking another
+/// application), unless pinned, guarded (dialogs / IME / menus) or just shown.
+/// Mirrors the Windows flow: a short delay lets a click that lands on TieZ's
+/// own popup/drag surface settle first.
+#[cfg(target_os = "linux")]
+fn handle_blur(window: &tauri::Window) {
+    if is_blur_ignored() || WINDOW_PINNED.load(Ordering::Relaxed) {
+        return;
+    }
+
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64;
+    if now.saturating_sub(LAST_SHOW_TIMESTAMP.load(Ordering::Relaxed)) < 500 {
+        return;
+    }
+
+    if IS_MOUSE_BUTTON_DOWN.load(Ordering::SeqCst) {
+        return;
+    }
+
+    let w = window.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let down = IS_MOUSE_BUTTON_DOWN.load(Ordering::SeqCst);
+        let tucked_by_edge = IS_HIDDEN.load(Ordering::Relaxed)
+            || CURRENT_DOCK.load(Ordering::Relaxed) != 0;
+        if !down && !tucked_by_edge && matches!(w.is_focused(), Ok(false)) {
+            if !is_blur_ignored() && !WINDOW_PINNED.load(Ordering::Relaxed) {
+                let _ = w.app_handle().emit("force-hide-compact-preview", ());
+                let _ = w.hide();
+                crate::app::window_manager::notify_main_window_hidden(w.app_handle());
+                NAVIGATION_ENABLED.store(false, Ordering::SeqCst);
+                NAVIGATION_MODE_ACTIVE.store(false, Ordering::SeqCst);
+                crate::global_state::SEARCH_TOP_HIT_ACTIVE.store(false, Ordering::SeqCst);
+                crate::app::light_mode::on_window_hidden();
+                let _ = crate::app::window_manager::restore_previous_app_focus(w.app_handle().clone());
+            }
+        }
+    });
+}
 
 #[cfg(target_os = "macos")]
 fn handle_blur(_window: &tauri::Window) {

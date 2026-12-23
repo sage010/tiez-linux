@@ -588,6 +588,144 @@ pub fn toggle_window(app: &AppHandle) {
     toggle_window_windows(app);
     #[cfg(target_os = "macos")]
     toggle_window_macos(app);
+    #[cfg(target_os = "linux")]
+    toggle_window_linux(app);
+}
+
+/// X11 window id of the application that was active before TieZ was summoned
+/// (Linux only). Used to hand focus back when TieZ hides or pastes.
+#[cfg(target_os = "linux")]
+static PREV_X11_WINDOW: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[cfg(target_os = "linux")]
+fn remember_previous_x11_window(window: &WebviewWindow) {
+    // When TieZ already holds focus (pinned window, second summon) the active
+    // window is TieZ itself and must not replace the remembered target.
+    if window.is_focused().unwrap_or(false) {
+        return;
+    }
+    if let Some(id) = crate::infrastructure::linux_api::window_tracker::active_window_id() {
+        PREV_X11_WINDOW.store(id as u64, Ordering::Relaxed);
+    }
+}
+
+/// Last known top-left of the main window (Linux/X11).
+///
+/// KWin/UKUI re-runs window placement every time a hidden window is mapped
+/// again (cascade placement), which walks the panel across the screen on every
+/// summon. Remember the real position and put it back after each show.
+#[cfg(target_os = "linux")]
+static LAST_MAIN_WINDOW_POS: std::sync::Mutex<Option<(i32, i32)>> = std::sync::Mutex::new(None);
+
+#[cfg(target_os = "linux")]
+fn remember_main_window_position(window: &WebviewWindow) {
+    if let Ok(pos) = window.outer_position() {
+        if let Ok(mut guard) = LAST_MAIN_WINDOW_POS.lock() {
+            *guard = Some((pos.x, pos.y));
+        }
+    }
+}
+
+/// Puts the main window back at its remembered position once it is mapped.
+/// Called right after `show()`; a short delayed re-apply covers window
+/// managers that finish their own cascade placement asynchronously.
+#[cfg(target_os = "linux")]
+fn restore_main_window_position_after_show(app: &AppHandle, window: &WebviewWindow) {
+    let pos = LAST_MAIN_WINDOW_POS.lock().ok().and_then(|guard| *guard);
+    let Some((x, y)) = pos else {
+        return;
+    };
+    let _ = window.set_position(tauri::PhysicalPosition::new(x, y));
+    let app = app.clone();
+    let window = window.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(90));
+        let w = window.clone();
+        let _ = app.run_on_main_thread(move || {
+            if w.is_visible().unwrap_or(false) {
+                let _ = w.set_position(tauri::PhysicalPosition::new(x, y));
+            }
+        });
+    });
+}
+
+/// Records a user/window-manager move of the main window (Linux).
+#[cfg(target_os = "linux")]
+pub fn note_main_window_moved(x: i32, y: i32) {
+    if let Ok(mut guard) = LAST_MAIN_WINDOW_POS.lock() {
+        *guard = Some((x, y));
+    }
+}
+
+/// Takes (and clears) the remembered previous X11 window id.
+#[cfg(target_os = "linux")]
+pub fn take_previous_x11_window() -> Option<u32> {
+    let id = PREV_X11_WINDOW.swap(0, Ordering::Relaxed);
+    if id == 0 {
+        None
+    } else {
+        Some(id as u32)
+    }
+}
+
+/// Linux/X11 toggle: mirrors the Windows/macOS flows with plain Tauri window
+/// calls (GTK backend) — hide when visible, otherwise bring the window back
+/// above other windows, optionally re-positioned at the mouse cursor.
+#[cfg(target_os = "linux")]
+fn toggle_window_linux(app_handle: &AppHandle) {
+    if crate::app::light_mode::needs_rebuild(app_handle) {
+        rebuild_then_toggle(app_handle);
+        return;
+    }
+
+    if let Some(window) = app_handle.get_webview_window("main") {
+        let is_visible = window.is_visible().unwrap_or(false);
+
+        if is_visible {
+            let _ = app_handle.emit("force-hide-compact-preview", ());
+            let pinned = WINDOW_PINNED.load(Ordering::Relaxed);
+            remember_main_window_position(&window);
+            let _ = window.set_always_on_top(pinned);
+            crate::infrastructure::linux_api::window::set_window_focusable(&window, false);
+            let _ = window.hide();
+            notify_main_window_hidden(app_handle);
+            let _ = restore_previous_app_focus(app_handle.clone());
+
+            IS_HIDDEN.store(false, Ordering::Relaxed);
+            CURRENT_DOCK.store(0, Ordering::Relaxed);
+            NAVIGATION_ENABLED.store(false, Ordering::SeqCst);
+            NAVIGATION_MODE_ACTIVE.store(false, Ordering::SeqCst);
+            crate::global_state::SEARCH_TOP_HIT_ACTIVE.store(false, Ordering::SeqCst);
+            crate::app::light_mode::on_window_hidden();
+            return;
+        }
+
+        crate::app::light_mode::on_window_shown();
+        remember_previous_x11_window(&window);
+
+        IS_HIDDEN.store(false, Ordering::Relaxed);
+        CURRENT_DOCK.store(0, Ordering::Relaxed);
+        NAVIGATION_ENABLED.store(true, Ordering::SeqCst);
+
+        let pinned = WINDOW_PINNED.load(Ordering::Relaxed);
+        let _ = window.set_always_on_top(true);
+        crate::infrastructure::linux_api::window::set_window_focusable(&window, !pinned);
+        let _ = app_handle.emit("window-pinned-changed", pinned);
+
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64;
+        LAST_SHOW_TIMESTAMP.store(now, Ordering::Relaxed);
+        maybe_position_window_follow_mouse(app_handle, &window);
+
+        apply_window_vibrancy(app_handle, &window);
+        let _ = window.show();
+        restore_main_window_position_after_show(app_handle, &window);
+        let _ = window.set_focus();
+        let _ = app_handle.emit("clipboard-shown", ());
+        maybe_open_devtools(&window);
+    }
 }
 
 /// Whether the clipboard window is currently on screen.
@@ -978,6 +1116,11 @@ pub fn activate_window_focus(app_handle: AppHandle) -> Result<(), String> {
     if let Some(window) = app_handle.get_webview_window("main") {
         #[cfg(target_os = "macos")]
         crate::infrastructure::macos_api::window::set_window_focusable(&window, true);
+        #[cfg(target_os = "linux")]
+        {
+            crate::infrastructure::linux_api::window::set_window_focusable(&window, true);
+            remember_previous_x11_window(&window);
+        }
 
         #[cfg(windows)]
         {
@@ -1115,6 +1258,11 @@ pub fn focus_clipboard_window(app_handle: AppHandle) -> Result<(), String> {
         crate::app::setup::persist_edge_dock(&app_handle, 0);
         #[cfg(target_os = "macos")]
         crate::infrastructure::macos_api::window::set_window_focusable(&window, true);
+        #[cfg(target_os = "linux")]
+        {
+            crate::infrastructure::linux_api::window::set_window_focusable(&window, true);
+            remember_previous_x11_window(&window);
+        }
 
         #[cfg(windows)]
         {
@@ -1159,7 +1307,17 @@ pub fn focus_clipboard_window(app_handle: AppHandle) -> Result<(), String> {
         }
         #[cfg(not(target_os = "macos"))]
         {
+            #[cfg(target_os = "linux")]
+            {
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_millis() as u64;
+                LAST_SHOW_TIMESTAMP.store(now, Ordering::Relaxed);
+            }
             let _ = window.show();
+            #[cfg(target_os = "linux")]
+            restore_main_window_position_after_show(&app_handle, &window);
             let _ = window.set_focus();
             let _ = app_handle.emit("clipboard-shown", ());
             maybe_open_devtools(&window);
@@ -1192,6 +1350,14 @@ pub fn restore_previous_app_focus(_app_handle: AppHandle) -> Result<(), String> 
             if !prev_app.trim().is_empty() {
                 crate::infrastructure::macos_api::apps::activate_app_by_name(&prev_app);
             }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        if let Some(window_id) = take_previous_x11_window() {
+            crate::infrastructure::linux_api::window_tracker::activate_window(window_id);
+            std::thread::sleep(std::time::Duration::from_millis(60));
         }
     }
 

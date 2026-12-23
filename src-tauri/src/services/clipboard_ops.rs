@@ -575,7 +575,10 @@ pub fn copy_private_text(text: String) -> Result<(), String> {
     #[cfg(target_os = "windows")]
     return unsafe { crate::infrastructure::windows_api::win_clipboard::set_clipboard_text_private(&text) };
 
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    #[cfg(target_os = "linux")]
+    return crate::infrastructure::linux_api::clipboard::set_clipboard_text(&text);
+
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
     return Clipboard::new()
         .and_then(|mut clipboard| clipboard.set_text(text))
         .map_err(|e| e.to_string());
@@ -751,8 +754,10 @@ async fn handle_window_focus_for_paste(app_handle: &tauri::AppHandle) -> AppResu
     if let Some(window) = app_handle.get_webview_window("main") {
         window_was_visible = window.is_visible().unwrap_or(false);
         let _ = app_handle.emit("force-hide-compact-preview", ());
-        #[cfg(not(target_os = "windows"))]
+        #[cfg(target_os = "macos")]
         crate::infrastructure::macos_api::window::set_window_focusable(&window, false);
+        #[cfg(target_os = "linux")]
+        crate::infrastructure::linux_api::window::set_window_focusable(&window, false);
         if !window_pinned {
             let _ = window.set_always_on_top(false);
             #[cfg(target_os = "macos")]
@@ -789,7 +794,23 @@ async fn handle_window_focus_for_paste(app_handle: &tauri::AppHandle) -> AppResu
             .await;
         }
 
-        #[cfg(not(target_os = "macos"))]
+        // Linux/X11: re-activate the window that was focused before TieZ and
+        // give the window manager a moment to move keyboard focus there
+        // before the paste keystroke is synthesized.
+        #[cfg(target_os = "linux")]
+        {
+            if let Some(window_id) = crate::app::window_manager::take_previous_x11_window() {
+                crate::infrastructure::linux_api::window_tracker::activate_window(window_id);
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(if window_pinned {
+                140
+            } else {
+                110
+            }))
+            .await;
+        }
+
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
         tokio::time::sleep(std::time::Duration::from_millis(if window_pinned {
             80
         } else {
@@ -954,7 +975,17 @@ async fn copy_content_to_system_clipboard(
                         .map_err(AppError::Internal)?;
                     }
 
-                    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+                    #[cfg(target_os = "linux")]
+                    {
+                        // X11: publish the files as text/uri-list (plus the
+                        // GNOME copied-files flavour and plain paths).
+                        crate::infrastructure::linux_api::clipboard::set_clipboard_files(
+                            file_paths.clone(),
+                        )
+                        .map_err(AppError::Internal)?;
+                    }
+
+                    #[cfg(all(not(target_os = "windows"), not(target_os = "macos"), not(target_os = "linux")))]
                     {
                         let mut clipboard = arboard::Clipboard::new().map_err(AppError::from)?;
                         clipboard
@@ -979,10 +1010,16 @@ async fn copy_content_to_system_clipboard(
                 // Store pixel/byte hash in HASH_ALT
                 crate::LAST_APP_SET_HASH_ALT.store(primary_hash, Ordering::SeqCst);
             } else {
-                let mut clipboard = arboard::Clipboard::new().map_err(AppError::from)?;
-                clipboard
-                    .set_text(content.to_string())
-                    .map_err(AppError::from)?;
+                #[cfg(target_os = "linux")]
+                crate::infrastructure::linux_api::clipboard::set_clipboard_text(content)
+                    .map_err(AppError::Internal)?;
+                #[cfg(not(target_os = "linux"))]
+                {
+                    let mut clipboard = arboard::Clipboard::new().map_err(AppError::from)?;
+                    clipboard
+                        .set_text(content.to_string())
+                        .map_err(AppError::from)?;
+                }
             }
         }
         ct if ct == "rich_text" || (paste_with_format && html_content.is_some()) => {
@@ -1049,7 +1086,17 @@ async fn copy_content_to_system_clipboard(
                         )?;
                     }
 
-                    #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
+                    #[cfg(target_os = "linux")]
+                    {
+                        let _ = image_bytes;
+                        // X11: publish text + text/html from a persistent owner.
+                        crate::infrastructure::linux_api::clipboard::set_clipboard_text_and_html(
+                            &paste_plain, &paste_html,
+                        )
+                        .map_err(AppError::Internal)?;
+                    }
+
+                    #[cfg(all(not(target_os = "macos"), not(target_os = "windows"), not(target_os = "linux")))]
                     {
                         let _ = image_bytes;
                         let mut clipboard = arboard::Clipboard::new().map_err(AppError::from)?;
@@ -1072,7 +1119,7 @@ async fn copy_content_to_system_clipboard(
     Ok(())
 }
 
-#[cfg(any(target_os = "windows", target_os = "macos"))]
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
 fn image_extension_for_bytes(bytes: &[u8]) -> &'static str {
     if bytes.len() >= 3 && &bytes[0..3] == b"GIF" {
         "gif"
@@ -1156,7 +1203,7 @@ fn resolve_image_paste_path(bytes: &[u8], source_path: Option<&str>) -> AppResul
     write_temp_image_path(bytes)
 }
 
-#[cfg(any(target_os = "windows", target_os = "macos"))]
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
 fn encode_png_from_rgba(rgba: &image::RgbaImage) -> AppResult<Vec<u8>> {
     let mut png_buf = Vec::new();
     image::DynamicImage::ImageRgba8(rgba.clone())
@@ -1285,7 +1332,23 @@ fn copy_image_bytes_to_clipboard(
         return Ok((primary_hash, secondary_hash));
     }
 
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "linux")]
+    {
+        let _ = source_path;
+        // X11: publish image/png from a persistent selection owner.
+        let png_bytes: Vec<u8> = if !is_gif && image_extension_for_bytes(&bytes) == "png" {
+            bytes.clone()
+        } else {
+            encode_png_from_rgba(
+                &image::RgbaImage::from_raw(width, height, raw_bytes.clone())
+                    .ok_or_else(|| AppError::Internal("无法处理图片，请重新复制。".to_string()))?,
+            )?
+        };
+        crate::infrastructure::linux_api::clipboard::set_clipboard_image(&png_bytes, "")
+            .map_err(AppError::Internal)?;
+    }
+
+    #[cfg(all(not(target_os = "windows"), not(target_os = "linux")))]
     {
         let _ = source_path;
         let mut clipboard = arboard::Clipboard::new().map_err(AppError::from)?;
@@ -1314,7 +1377,17 @@ async fn copy_text_with_retry(content: &str) -> AppResult<()> {
             .map_err(AppError::Internal)?;
     }
 
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "linux")]
+    {
+        // X11: arboard releases the selection when its handle drops, losing the
+        // clipboard on desktops without a clipboard manager; publish from a
+        // persistent owner thread instead.
+        crate::infrastructure::linux_api::clipboard::set_clipboard_text(&paste_text)
+            .map_err(AppError::Internal)?;
+        return Ok(());
+    }
+
+    #[cfg(all(not(target_os = "macos"), not(target_os = "linux")))]
     {
         let mut retries = 3;
         while retries > 0 {
@@ -1934,7 +2007,7 @@ pub fn send_paste_keystroke(method: &str, content: Option<&str>, content_type: O
         }
     }
 
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "macos")]
     {
         let _method = method;
         let _content = content;
@@ -1957,6 +2030,22 @@ pub fn send_paste_keystroke(method: &str, content: Option<&str>, content_type: O
             }
         } else {
             println!("[WARN] Native Command+V dispatch failed");
+        }
+    }
+
+    // Linux/X11: synthesize Ctrl+V (Ctrl+Shift+V in terminals) for the
+    // focused window through XTEST. The payload is already on the clipboard,
+    // so a manual paste still works when xdotool is unavailable.
+    #[cfg(target_os = "linux")]
+    {
+        let _method = method;
+        let _content = content;
+        if crate::infrastructure::linux_api::input::send_paste_keystroke() {
+            if let Some(app) = crate::global_state::GLOBAL_APP_HANDLE.get() {
+                crate::services::ui_sound::schedule_paste_sound(app);
+            }
+        } else {
+            println!("[WARN] Native paste keystroke dispatch failed (xdotool)");
         }
     }
 

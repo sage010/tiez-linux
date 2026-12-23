@@ -898,6 +898,12 @@ fn write_incoming_text(app: &AppHandle, text: String) {
         .as_secs();
     LAST_APP_SET_HASH.store(hasher.finish(), Ordering::SeqCst);
     LAST_APP_SET_TIMESTAMP.store(now, Ordering::SeqCst);
+    #[cfg(target_os = "linux")]
+    {
+        // X11: keep ownership of the CLIPBOARD selection (arboard drops it).
+        let _ = crate::infrastructure::linux_api::clipboard::set_clipboard_text(&text);
+    }
+    #[cfg(not(target_os = "linux"))]
     if let Ok(mut clipboard) = arboard::Clipboard::new() {
         for _ in 0..3 {
             if clipboard.set_text(text.clone()).is_ok() {
